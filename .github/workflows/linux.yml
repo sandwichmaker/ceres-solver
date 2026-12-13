@@ -270,3 +270,94 @@ jobs:
         run: |
           ctest ${{matrix.preset && format('--preset={0}', matrix.preset) || '--test-dir build'}} \
                 -j$(nproc)
+
+  clang-tidy:
+    name: clang-tidy (IWYU)
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        shell: bash -e -o pipefail {0}
+    env:
+      CMAKE_GENERATOR: Ninja
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Collect Changed C++ Files
+        id: changed
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            if [[ -z "${BASE}" || "${BASE}" == "0000000000000000000000000000000000000000" ]]; then
+              BASE="HEAD~1"
+            fi
+          fi
+          git diff --name-only --diff-filter=ACMR "${BASE}" HEAD -- '*.cc' > changed_files.txt
+          if [[ -s changed_files.txt ]]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            cat changed_files.txt
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Dependencies
+        if: steps.changed.outputs.has_files == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            clang-tidy \
+            cmake \
+            libbenchmark-dev \
+            libblas-dev \
+            libeigen3-dev \
+            liblapack-dev \
+            libmetis-dev \
+            libsuitesparse-dev \
+            ninja-build
+
+      - name: Configure
+        if: steps.changed.outputs.has_files == 'true'
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build \
+                -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+                -DBUILD_BENCHMARKS=ON \
+                -DBUILD_EXAMPLES=ON \
+                -DBUILD_SHARED_LIBS=OFF \
+                -DWITH_CUDA=OFF \
+                -DWITH_SUITESPARSE=ON
+
+      - name: Run clang-tidy on Changed Files
+        if: steps.changed.outputs.has_files == 'true'
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, subprocess, sys
+
+          with open("build/compile_commands.json") as f:
+            db_files = {os.path.realpath(e["file"]) for e in json.load(f)}
+          with open("changed_files.txt") as f:
+            changed = [line.strip() for line in f if line.strip()]
+
+          targets = [p for p in changed if os.path.realpath(p) in db_files]
+          if not targets:
+            print("No changed .cc files in compilation database.")
+            sys.exit(0)
+
+          cmd = [
+              "run-clang-tidy",
+              "-p", "build",
+              "-warnings-as-errors=*",
+              "-j", str(os.cpu_count() or 4),
+          ] + [f"^{re.escape(os.path.realpath(p))}$" for p in targets]
+          sys.exit(subprocess.call(cmd))
+          EOF
